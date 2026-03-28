@@ -1,7 +1,6 @@
 -- ============================================================================
 -- ShowItemLevel.lua
--- Displays item level with tier detection based on item level (Midnight-ready)
--- Format: 276 (Hero)
+-- Smart Cache + TTL + Fast Fingerprint (hashed)
 -- ============================================================================
 
 local ADDON_NAME = ...
@@ -11,13 +10,49 @@ local Addon = CreateFrame("Frame")
 Addon:RegisterEvent("ADDON_LOADED")
 Addon:RegisterEvent("INSPECT_READY")
 Addon:RegisterEvent("UNIT_INVENTORY_CHANGED")
+Addon:RegisterEvent("PLAYER_LOGOUT")
 
 -- UI Elements
 local InspectOverlayFrame = nil
 local ItemLevelText = nil
 
--- Cache (per session)
+-- Cache
 local InspectCache = {}
+local CACHE_TTL = 120 -- seconds (safety fallback)
+
+-- ============================================================================
+-- Fast Hash (FNV-1a 32-bit)
+-- ============================================================================
+local function FastHash(str)
+    local hash = 2166136261
+
+    for i = 1, #str do
+        hash = bit.bxor(hash, string.byte(str, i))
+        hash = (hash * 16777619) % 2^32
+    end
+
+    return hash
+end
+
+-- ============================================================================
+-- Gear Fingerprint (Hashed)
+-- ============================================================================
+local function GetGearFingerprintHash(unit)
+    local concat = {}
+
+    for slot = 1, 17 do
+        local link = GetInventoryItemLink(unit, slot)
+
+        if link then
+            local itemString = string.match(link, "item:[^|]+")
+            concat[#concat + 1] = itemString or link
+        else
+            concat[#concat + 1] = "0"
+        end
+    end
+
+    return FastHash(table.concat(concat, ":"))
+end
 
 -- ============================================================================
 -- Tier Definitions
@@ -41,7 +76,7 @@ local TIER_COLORS = {
 }
 
 -- ============================================================================
--- Item Level → Tier Mapping (Midnight)
+-- Item Level → Tier Mapping
 -- ============================================================================
 local ILVL_TRACKS = {
     { min = 0,   max = 219, tier = 1 }, -- Explorer
@@ -65,7 +100,7 @@ local function GetItemTierFromILvl(ilvl)
 end
 
 -- ============================================================================
--- Tier Calculation (Dominant Tier)
+-- Tier Calculation
 -- ============================================================================
 local function GetDominantTrackTier(unit)
     local tierCounts = {}
@@ -76,7 +111,6 @@ local function GetDominantTrackTier(unit)
         if itemLink then
             local ilvl = C_Item.GetDetailedItemLevelInfo(itemLink)
 
-            -- Safety: skip if item not ready yet
             if ilvl and ilvl > 0 then
                 local tier = GetItemTierFromILvl(ilvl)
                 if tier then
@@ -111,11 +145,9 @@ local function InitializeInspectUI()
     InspectOverlayFrame:SetAllPoints(InspectFrame)
 
     ItemLevelText = InspectOverlayFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-
     ItemLevelText:SetFont(STANDARD_TEXT_FONT, 17, "OUTLINE")
     ItemLevelText:SetShadowOffset(1, -1)
     ItemLevelText:SetShadowColor(0, 0, 0, 0.8)
-
     ItemLevelText:SetPoint("CENTER", InspectModelFrame, "BOTTOM", 0, 35)
 
     ItemLevelText:SetText("")
@@ -129,7 +161,7 @@ local function InitializeInspectUI()
 end
 
 -- ============================================================================
--- Apply Display
+-- Display
 -- ============================================================================
 local function ApplyDisplay(ilvl, tier)
     if not ItemLevelText then return end
@@ -164,7 +196,7 @@ local function ApplyDisplay(ilvl, tier)
 end
 
 -- ============================================================================
--- Update Logic
+-- Update Logic (SMART CACHE)
 -- ============================================================================
 local function UpdateItemLevel(unit)
     if not unit or not UnitExists(unit) then return end
@@ -172,23 +204,34 @@ local function UpdateItemLevel(unit)
     local guid = UnitGUID(unit)
     if not guid then return end
 
-    -- Cache hit
-    if InspectCache[guid] then
-        local cached = InspectCache[guid]
-        ApplyDisplay(cached.ilvl, cached.tier)
-        return
+    local now = GetTime()
+    local currentHash = GetGearFingerprintHash(unit)
+    local cached = InspectCache[guid]
+
+    -- Cache hit (valid)
+    if cached then
+        local isSameGear = cached.fingerprintHash == currentHash
+        local isFresh = (now - (cached.timestamp or 0)) < CACHE_TTL
+
+        if isSameGear and isFresh then
+            ApplyDisplay(cached.ilvl, cached.tier)
+            return
+        end
     end
 
-    -- Cache miss
+    -- Cache miss / stale
     C_Timer.After(0.1, function()
         if not UnitExists(unit) then return end
 
         local ilvl = C_PaperDollInfo.GetInspectItemLevel(unit)
         local tier = GetDominantTrackTier(unit)
+        local newHash = GetGearFingerprintHash(unit)
 
         InspectCache[guid] = {
             ilvl = ilvl,
-            tier = tier
+            tier = tier,
+            fingerprintHash = newHash,
+            timestamp = GetTime()
         }
 
         ApplyDisplay(ilvl, tier)
@@ -196,7 +239,7 @@ local function UpdateItemLevel(unit)
 end
 
 -- ============================================================================
--- Event Handling
+-- Events
 -- ============================================================================
 Addon:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
@@ -219,41 +262,35 @@ Addon:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "UNIT_INVENTORY_CHANGED" then
         local unit = ...
-        if not unit then return end
-
         if InspectFrame and InspectFrame.unit == unit then
             local guid = UnitGUID(unit)
             if guid then
                 InspectCache[guid] = nil
             end
         end
+
+    elseif event == "PLAYER_LOGOUT" then
+        wipe(InspectCache)
     end
 end)
 
-
 -- ============================================================================
--- Tooltip Integration (Midnight / modern WoW)
+-- Tooltip
 -- ============================================================================
-
 TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, function(tooltip, data)
     if not data or not data.guid then return end
 
-    local guid = data.guid
-    local cached = InspectCache[guid]
-
+    local cached = InspectCache[data.guid]
     if not cached or not cached.ilvl then return end
 
-    local ilvl = cached.ilvl
-    local tier = cached.tier
+    local text = string.format("Item Level: %.0f", cached.ilvl)
 
-    local text = string.format("Item Level: %.0f", ilvl)
-
-    if tier and TIER_NAMES[tier] then
-        text = string.format("%s (%s)", text, TIER_NAMES[tier])
+    if cached.tier and TIER_NAMES[cached.tier] then
+        text = string.format("%s (%s)", text, TIER_NAMES[cached.tier])
     end
 
-    if tier and TIER_COLORS[tier] then
-        tooltip:AddLine(text, unpack(TIER_COLORS[tier]))
+    if cached.tier and TIER_COLORS[cached.tier] then
+        tooltip:AddLine(text, unpack(TIER_COLORS[cached.tier]))
     else
         tooltip:AddLine(text, 1, 1, 1)
     end
